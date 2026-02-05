@@ -1,0 +1,174 @@
+services:
+  # 1. Base de Datos
+  db:
+    image: postgres:15
+    container_name: tfg-db
+    environment:
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: tfg_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - tfg-network
+
+  # 2. Keycloak
+  keycloak:
+    image: quay.io/keycloak/keycloak:22.0.0
+    container_name: tfg-keycloak
+    command: start-dev --import-realm
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_HTTP_ENABLED: "true"
+      KC_HOSTNAME_STRICT: "false"
+      KC_HOSTNAME_STRICT_HTTPS: "false"
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://db:5432/tfg_db
+      KC_DB_USERNAME: user
+      KC_DB_PASSWORD: password
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./keycloak-config:/opt/keycloak/data/import
+    networks:
+      - tfg-network
+    depends_on:
+      - db
+
+  # 3. Backend Principal
+  backend-core:
+    build: 
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: tfg-backend-core
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=postgresql://user:password@db:5432/tfg_db
+      - KEYCLOAK_INTERNAL_URL=http://keycloak:8080/realms/gestion-tfg
+      - KEYCLOAK_EXTERNAL_URL=http://localhost:8080/realms/gestion-tfg
+      - REDIS_URL=redis://redis:6379/0
+    volumes:
+      - ./uploads_data:/app/uploads
+      - ./backend:/app
+    networks:
+      - tfg-network
+    depends_on:
+      - db
+      - keycloak
+      - redis
+
+  # 4. Backend Reporting
+  backend-reporting:
+    build:
+      context: ./backend/reporting
+      dockerfile: Dockerfile
+    container_name: tfg-backend-reporting
+    ports:
+      - "8001:8000"
+    environment:
+      - DATABASE_URL=postgresql://user:password@db:5432/tfg_db
+      - KEYCLOAK_INTERNAL_URL=http://keycloak:8080/realms/gestion-tfg
+      - KEYCLOAK_EXTERNAL_URL=http://localhost:8080/realms/gestion-tfg
+    volumes:
+      - ./output_compartido:/app/output
+    networks:
+      - tfg-network
+    depends_on:
+      - db
+      - keycloak
+
+  # 5. ESB Gateway
+  esb-gateway:
+    build:
+      context: ./esb
+      dockerfile: Dockerfile
+    container_name: tfg-esb
+    ports:
+      - "8090:8090"
+    environment:
+      - SERVER_PORT=8090
+    networks:
+      - tfg-network
+    depends_on:
+      - backend-core
+      - backend-reporting
+      - keycloak
+
+  # 6. Redis (Para Celery)
+  redis:
+    image: redis:7-alpine
+    container_name: tfg-redis
+    ports:
+      - "6379:6379"
+    networks:
+      - tfg-network
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+
+  # 7. Celery Worker
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: tfg-celery-worker
+    command: celery -A celery_config worker --loglevel=info -Q celery,validacion,informes,notificaciones,procesamiento
+    environment:
+      - DATABASE_URL=postgresql://user:password@db:5432/tfg_db
+      - REDIS_URL=redis://redis:6379/0
+      - KEYCLOAK_INTERNAL_URL=http://keycloak:8080/realms/gestion-tfg
+    volumes:
+      - ./uploads_data:/app/uploads
+      - ./output_compartido:/app/output
+    networks:
+      - tfg-network
+    depends_on:
+      - db
+      - redis
+      - backend-core
+
+  # 8. Celery Beat (Tareas programadas)
+  celery-beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: tfg-celery-beat
+    command: celery -A celery_config beat --loglevel=info
+    environment:
+      - DATABASE_URL=postgresql://user:password@db:5432/tfg_db
+      - REDIS_URL=redis://redis:6379/0
+    networks:
+      - tfg-network
+    depends_on:
+      - db
+      - redis
+      - celery-worker
+
+  # 9. Frontend
+  frontend:
+    build: 
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: tfg-frontend
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules # Evita que se sobrescriban los módulos dentro del contenedor
+    networks:
+      - tfg-network
+    depends_on:
+      - esb-gateway
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  tfg-network:
+    driver: bridge
